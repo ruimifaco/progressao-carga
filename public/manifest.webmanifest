@@ -1,0 +1,16 @@
+{
+  "id": "./",
+  "name": "Progressão de Carga",
+  "short_name": "Progressão",
+  "description": "Ficha, cronômetro e histórico de musculação offline.",
+  "lang": "pt-BR",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#16191b",
+  "theme_color": "#16191b",
+  "icons": [
+    { "src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

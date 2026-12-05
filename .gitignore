@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.certs/
+*.pem
+*.key
+progressao-de-carga-????-??-??*.json
+.DS_Store

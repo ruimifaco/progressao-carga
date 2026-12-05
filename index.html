@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#16191b">
+    <meta name="description" content="Ficha, cronômetro e histórico de musculação offline.">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <link rel="manifest" href="./manifest.webmanifest">
+    <link rel="icon" href="./icon-192.png" type="image/png">
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png">
+    <title>Progressão de Carga</title>
+  </head>
+  <body>
+    <div class="topbar">
+      <div class="top-inner">
+        <span class="brand"><img src="./icon-192.png" alt="" width="34" height="34"> Progressão de Carga</span>
+        <span id="offline" class="offline" role="status">Preparando cache offline…</span>
+        <details class="audio-settings">
+          <summary>Sons</summary>
+          <div class="audio-controls">
+            <label for="cue-volume">Volume dos sinais</label>
+            <output for="cue-volume" id="cue-volume-value"></output>
+            <input type="range" id="cue-volume" min="0" max="100" step="1">
+          </div>
+        </details>
+      </div>
+    </div>
+    <main tabindex="-1" id="conteudo"><p>Carregando ficha…</p></main>
+    <nav aria-label="Navegação principal">
+      <div class="nav-inner">
+        <button data-action="nav" data-view="training">Treinos</button>
+        <button data-action="nav" data-view="session">Sessão</button>
+        <button data-action="nav" data-view="history">Histórico</button>
+      </div>
+    </nav>
+    <p id="notice" class="notice" role="status" hidden></p>
+    <input id="backup-file" type="file" aria-label="Selecionar backup JSON" accept=".json,application/json" hidden>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
