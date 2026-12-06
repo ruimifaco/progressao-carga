@@ -3,10 +3,11 @@ import { test } from 'node:test'
 import { parseBackup } from '../src/backup.ts'
 import {
   beginExecution, cadenceAt, closeSession, countdownFor, finishSet, moveSet, newSession, nextSetIndex, selectExercise, previousResult,
-  readyForNext, requestStart, restElapsed, restWarningTimes, saveMetrics, sessionRef, setCountdown, steps,
+  readyForNext, requestStart, restElapsed, restReadyToStart, restWarningTimes, saveMetrics, sessionRef, setCountdown, steps, toggleRestPause,
 } from '../src/model.ts'
 import type { AppData, Exercise, Session, Workout } from '../src/model.ts'
 import { seed } from '../src/seed.ts'
+import { trainingReport } from '../src/report.ts'
 
 const startTime = new Date(2026, 11, 4, 17, 0).getTime()
 const metrics = { load: 12.5, reps: 18, rir: null, note: 'Série registrada' }
@@ -180,12 +181,74 @@ test('pula um exercício, volta depois e preserva os registros na ordem em que f
     [elevacao.sets[0].id, supino.sets[0].id])
 })
 
-test('alterna as fases diretamente e estima somente ciclos inteiros', () => {
+test('conta a repetição no início da concêntrica em qualquer ordem de fases', () => {
   const cadence = seed().workouts[2].exercises[0].cadence
+  assert.equal(cadenceAt(cadence, 0).reps, 0)
   assert.equal(cadenceAt(cadence, 2999).phase, 'excentrica')
   assert.equal(cadenceAt(cadence, 3000).phase, 'concentrica')
-  assert.equal(cadenceAt(cadence, 3999).reps, 0)
+  assert.equal(cadenceAt(cadence, 3000).reps, 1)
+  assert.equal(cadenceAt(cadence, 3999).reps, 1)
   assert.equal(cadenceAt(cadence, 4000).reps, 1)
   assert.equal(cadenceAt(cadence, 4000).phase, 'excentrica')
-  assert.equal(cadenceAt({ ...cadence, first: 'concentrica' }, 1000).phase, 'excentrica')
+  const reversed = { ...cadence, first: 'concentrica' } as const
+  assert.equal(cadenceAt(reversed, 0).reps, 1)
+  assert.equal(cadenceAt(reversed, 1000).phase, 'excentrica')
+  assert.equal(cadenceAt(reversed, 1000).reps, 1)
+  assert.equal(cadenceAt(reversed, 4000).reps, 2)
+})
+
+test('compara placas por academia e máquina e exporta a primeira reavaliação até 17/12 inclusive', () => {
+  const data = seed()
+  function archive(day: number, gym: string, machine: string, load: number) {
+    const time = new Date(2026, 11, day, 17).getTime()
+    const workout = structuredClone(data.workouts[0])
+    workout.exercises = workout.exercises.slice(0, 1)
+    const exercise = workout.exercises[0]
+    exercise.sets = exercise.sets.filter(set => set.kind === 'work')
+    exercise.equipment[0].unit = 'placas'
+    exercise.equipment[0].machine = machine
+    const session = newSession(workout, time)
+    session.gym = gym
+    session.watchStarted = true
+    data.active = session
+    startNow(session, time)
+    finishSet(session, time + 1000)
+    saveMetrics(session, exercise.sets[0].id, { load, reps: 10, rir: { min: 1, max: 2 }, note: 'teste' })
+    assert.ok(closeSession(data, sessionRef(session), time + 2000))
+  }
+  archive(16, 'Academia A', 'Máquina 1', 4)
+  archive(17, 'Academia A', 'Máquina 1', 5)
+  archive(17, 'Academia B', 'Máquina 1', 9)
+  archive(18, 'Academia A', 'Máquina 2', 12)
+
+  const restored = parseBackup(JSON.stringify(data))
+  const exercise = restored.history[0].workout.exercises[0]
+  assert.equal(previousResult(restored.history, exercise, exercise.sets[0], true, 'Academia A')?.metrics?.load, 5)
+  const report = trainingReport(restored, '', '2026-12-17', false)
+  assert.equal(report.treinos.length, 3)
+  assert.equal(report.treinos[1].ciclo, 'Primeira reavaliação da ficha 1.0')
+  assert.equal(report.treinos[1].series[0].unidade, 'placas')
+  assert.deepEqual(report.treinos[1].series[0].rir, { min: 1, max: 2 })
+  assert.equal(report.treinos[1].series[0].nota, undefined)
+})
+
+test('pausa o descanso, preserva a pausa no backup e inicia a próxima série sem preparar de novo', () => {
+  const data = seed()
+  const session = newSession(data.workouts[0], startTime)
+  data.active = session
+  startNow(session, startTime)
+  const ended = startTime + 3000
+  finishSet(session, ended)
+  toggleRestPause(session, ended + 36000)
+  const restored = parseBackup(JSON.stringify(data)).active!
+  assert.equal(restElapsed(restored, ended + 100000), 36000)
+  assert.equal(restReadyToStart(restored, ended + 100000), false)
+  toggleRestPause(restored, ended + 100000)
+  assert.equal(restReadyToStart(restored, ended + 108999), false)
+  const nextStart = ended + 109000
+  assert.equal(restReadyToStart(restored, nextStart), true)
+  assert.equal(requestStart(restored, nextStart, false), true)
+  assert.equal(beginExecution(restored, nextStart), true)
+  assert.equal(restored.logs[0].restMs, 109000)
+  assert.equal(restored.logs[0].preparationMs, 0)
 })

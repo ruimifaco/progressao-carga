@@ -148,8 +148,8 @@ export class Cues {
     this.play(acoustics.restWarning, 0)
   }
 
-  countdown() {
-    this.play(acoustics.countdown, 0)
+  countdown(delay = 0) {
+    this.play(acoustics.countdown, delay)
   }
 
   stop() {

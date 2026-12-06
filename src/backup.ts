@@ -1,7 +1,7 @@
 import {
-  countdownOptions, loadUnits, steps, validMetrics,
+  countdownOptions, loadUnits, occurrenceKinds, steps, validMetrics,
 } from './model.ts'
-import type { AppData, Cadence, Countdown, Equipment, Exercise, Metrics, Range, Rest, Session, SetLog, SetPlan, Unit, Workout } from './model.ts'
+import type { AppData, Cadence, Countdown, Equipment, Exercise, Metrics, Occurrence, Range, Rest, Session, SessionReview, SetLog, SetPlan, Unit, Workout } from './model.ts'
 
 const record = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -31,7 +31,9 @@ function cadence(value: unknown): value is Cadence {
 
 function equipment(value: unknown): value is Equipment {
   return record(value) && id(value.id) && string(value.name, 100, 1) &&
-    loadUnits.includes(value.unit as Unit) && choice(value.countdown)
+    loadUnits.includes(value.unit as Unit) && choice(value.countdown) &&
+    (value.machine === undefined || string(value.machine, 100, 1)) &&
+    (value.setup === undefined || string(value.setup, 100, 1))
 }
 
 function setPlan(value: unknown): value is SetPlan {
@@ -69,13 +71,27 @@ function metrics(value: unknown): value is Metrics {
 
 function setLog(value: unknown): value is SetLog {
   return record(value) && id(value.setId) && integer(value.startedAt) && integer(value.endedAt, value.startedAt) &&
-    (value.restMs === null || integer(value.restMs)) && (value.metrics === null || metrics(value.metrics))
+    (value.restMs === null || integer(value.restMs)) && (value.metrics === null || metrics(value.metrics)) &&
+    (value.equipment === undefined || equipment(value.equipment)) &&
+    (value.preparationMs === undefined || typeof value.restMs === 'number' && integer(value.preparationMs, 0, value.restMs))
 }
 
-function validDate(value: unknown) {
+export function validDate(value: unknown): value is string {
   if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\d$/.test(value)) return false
   const date = new Date(value)
   return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value
+}
+
+export function validReview(value: unknown): value is SessionReview {
+  return record(value) && typeof value.discomfort === 'boolean' && string(value.detail, 200) &&
+    string(value.nextDay, 200) && integer(value.boredom, 0, 4) && string(value.boredomNote, 200) &&
+    (value.affectedSet === undefined || value.discomfort && id(value.affectedSet))
+}
+
+export function validOccurrence(value: unknown): value is Occurrence {
+  return record(value) && id(value.id) && validDate(value.date) &&
+    occurrenceKinds.includes(value.kind as Occurrence['kind']) &&
+    string(value.workout, 100) && string(value.reason, 200, 1) && string(value.preference, 200)
 }
 
 function session(value: unknown, archived: boolean): value is Session {
@@ -86,8 +102,13 @@ function session(value: unknown, archived: boolean): value is Session {
 
   const { index, logs, startedAt, phase, executionStartedAt, countdownEndsAt, endedAt } = value
   const ids = new Set(all.map(step => step.set.id))
+  if (value.gym !== undefined && !string(value.gym, 100, 1) ||
+      value.watchStarted !== undefined && typeof value.watchStarted !== 'boolean' ||
+      value.review !== undefined && (!validReview(value.review) ||
+        value.review.affectedSet !== undefined && !logs.some(log => log.setId === (value.review as SessionReview).affectedSet)) ||
+      value.preparationStartedAt !== undefined && (phase !== 'countdown' || !integer(value.preparationStartedAt, startedAt))) return false
   if (new Set(logs.map(log => log.setId)).size !== logs.length) return false
-  const { selectedExercise, restTarget } = value
+  const { selectedExercise, restTarget, restPausedAt, restPausedMs } = value
   if (selectedExercise !== undefined && (archived || (phase !== 'ready' && phase !== 'rest') ||
       !all.some(step => step.exercise.id === selectedExercise))) return false
   const { min, target, max } = all[index].set.rest
@@ -96,15 +117,20 @@ function session(value: unknown, archived: boolean): value is Session {
   for (const [position, log] of logs.entries()) {
     const next = logs[position + 1]
     if (!ids.has(log.setId) || log.startedAt < startedAt ||
-        (next && (log.metrics === null || next.startedAt < log.endedAt ||
+        (next && (next.startedAt < log.endedAt ||
           log.restMs !== next.startedAt - log.endedAt))) return false
   }
 
   const last = logs.at(-1)
+  if (restPausedAt !== undefined || restPausedMs !== undefined) {
+    if (archived || phase !== 'rest' || !last ||
+        (restPausedAt !== undefined && !integer(restPausedAt, last.endedAt)) ||
+        (restPausedMs !== undefined && !integer(restPausedMs))) return false
+  }
   if (last && phase !== 'running' && last.restMs !== null && (!archived || logs.length === all.length)) return false
   if (archived) {
     return phase === 'rest' && last?.setId === all[index].set.id &&
-      logs.every(log => log.metrics !== null) && integer(endedAt, last.endedAt) &&
+      integer(endedAt, last.endedAt) &&
       executionStartedAt === null && countdownEndsAt === null
   }
   if (endedAt !== null) return false
@@ -114,11 +140,11 @@ function session(value: unknown, archived: boolean): value is Session {
       return !logs.length && (selectedExercise === undefined || all[index].exercise.id === selectedExercise) &&
         executionStartedAt === null && countdownEndsAt === null
     case 'countdown':
-      return !logs.some(log => log.setId === all[index].set.id) && (!last || last.metrics !== null) &&
+      return !logs.some(log => log.setId === all[index].set.id) &&
         executionStartedAt === null && integer(countdownEndsAt, earliest)
     case 'running':
       return !logs.some(log => log.setId === all[index].set.id) && countdownEndsAt === null && integer(executionStartedAt, earliest) &&
-        (!last || (last.metrics !== null && last.restMs === executionStartedAt - last.endedAt))
+        (!last || last.restMs === executionStartedAt - last.endedAt)
     case 'rest':
       return last?.setId === all[index].set.id && executionStartedAt === null && countdownEndsAt === null
     default:
@@ -136,6 +162,8 @@ export function parseBackup(text: string): AppData {
   if (!record(data) || data.version !== 1 || !Array.isArray(data.workouts) ||
       !data.workouts.every(validWorkout) || !unique(data.workouts) ||
       !Array.isArray(data.history) || !data.history.every(item => session(item, true)) || !unique(data.history) ||
+      (data.occurrences !== undefined && (!Array.isArray(data.occurrences) ||
+        !data.occurrences.every(validOccurrence) || !unique(data.occurrences))) ||
       !(data.active === null || session(data.active, false)) ||
       (data.active && data.history.some(item => item.id === (data.active as Session).id))) {
     throw new Error('O arquivo não corresponde a um backup válido do app.')

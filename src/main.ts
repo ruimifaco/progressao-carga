@@ -1,17 +1,18 @@
 import './style.css'
 import { Cues, defaultCueVolume } from './audio.ts'
-import { parseBackup, validWorkout } from './backup.ts'
+import { parseBackup, validDate, validOccurrence, validReview, validWorkout } from './backup.ts'
 import { blankExercise, blankSet, blankWorkout, editor, readEditor, updateEditorUnit } from './editor.ts'
 import {
-  beginExecution, cadenceAt, closeSession, countdownOptions, finishSet, localDate, matches, moveSet,
-  newSession, parseLoad, readyForNext, requestStart, restElapsed, restWarningTimes, saveMetrics, selectExercise, sessionRef,
-  setCountdown, steps, validMetrics,
+  beginExecution, cadenceAt, closeSession, countdownFor, countdownOptions, equipmentFor, finishSet, gymChoices, localDate, matches, moveSet,
+  newSession, nextSetIndex, parseLoad, requestStart, restElapsed, restReadyToStart, restWarningTimes, saveMetrics, selectExercise, sessionRef,
+  setCountdown, steps, toggleRestPause, validMetrics,
 } from './model.ts'
 import type { AppData, Cadence, Countdown, Metrics, Rest, Session, SessionRef, Workout } from './model.ts'
+import { trainingReport } from './report.ts'
 import { update } from './storage.ts'
-import { activeSession, history, phases, seconds, sessionDate, training } from './view.ts'
+import { activeSession, history, loadText, phases, seconds, sessionDate, sessionReview, sessionSetup, training } from './view.ts'
 
-type Screen = 'training' | 'session' | 'history' | 'editor'
+type Screen = 'training' | 'session' | 'history' | 'editor' | 'setup' | 'review'
 const main = document.querySelector<HTMLElement>('main')!
 const notice = document.querySelector<HTMLElement>('#notice')!
 const importInput = document.querySelector<HTMLInputElement>('#backup-file')!
@@ -23,15 +24,23 @@ let data: AppData
 let screen: Screen
 let draft: Workout | null = null
 let expanded = new Set<string>()
+let setupWorkout: Workout | undefined
+let reviewId: string | undefined
+let finishRequestedAt: number | undefined
+let keepScreenAwake = false
+let wakeLock: WakeLockSentinel | undefined
+let wakeRequest = false
 let countdownArm: { ref: SessionRef; audible: boolean; lastSecond: number } | null = null
 let signaling = false
 let guide: { id: string; startedAt: number; phaseIndex: number } | null = null
 let restWarnings: ReturnType<typeof prepareRestWarnings> | null = null
+let automaticRest: SessionRef | null = null
 let preview: { cadence: Cadence; started: number; last: number } | null = null
 let foreground = 0
 let noticeTimer = 0
 let busy = false
 let cachedStep: ReturnType<typeof steps>[number] | undefined
+let cachedNext: ReturnType<typeof steps>[number] | undefined
 let cachedSession: AppData['active'] = null
 
 function updateCueVolume() {
@@ -60,7 +69,9 @@ volumeInput.addEventListener('change', () => {
 function currentStep() {
   if (data.active !== cachedSession) {
     cachedSession = data.active
-    cachedStep = cachedSession ? steps(cachedSession.workout)[cachedSession.index] : undefined
+    const all = cachedSession ? steps(cachedSession.workout) : []
+    cachedStep = cachedSession ? all[cachedSession.index] : undefined
+    cachedNext = cachedSession?.phase === 'rest' ? all[nextSetIndex(cachedSession, all)] : undefined
   }
   return cachedStep
 }
@@ -78,6 +89,7 @@ function report(error: unknown) {
 
 function go(to: Screen) {
   stopPreview()
+  if (to !== 'session') automaticRest = null
   screen = to
   render()
   window.scrollTo(0, 0)
@@ -85,13 +97,39 @@ function go(to: Screen) {
 }
 
 function render() {
+  const reviewing = data.active?.id === reviewId ? data.active : data.history.find(item => item.id === reviewId)
   main.innerHTML = screen === 'training' ? training(data) : screen === 'session' ? activeSession(data) :
-    screen === 'editor' && draft ? editor(draft, expanded) : history(data)
+    screen === 'editor' && draft ? editor(draft, expanded) : screen === 'setup' && setupWorkout ? sessionSetup(data, setupWorkout) :
+    screen === 'review' && reviewing ? sessionReview(reviewing) : history(data)
   for (const link of document.querySelectorAll<HTMLElement>('nav [data-view]')) {
     if (link.dataset.view === screen) link.setAttribute('aria-current', 'page')
     else link.removeAttribute('aria-current')
   }
   tick()
+  void syncWakeLock()
+}
+
+async function syncWakeLock() {
+  const active = keepScreenAwake && data?.active && !document.hidden
+  const button = main.querySelector<HTMLButtonElement>('[data-action="wake-lock"]')
+  if (button) {
+    button.hidden = !navigator.wakeLock
+    button.setAttribute('aria-pressed', String(keepScreenAwake))
+  }
+  if (!active) {
+    if (wakeLock && !wakeLock.released) await wakeLock.release().catch(() => {})
+    return
+  }
+  if (!navigator.wakeLock || wakeRequest || wakeLock && !wakeLock.released) return
+  wakeRequest = true
+  try {
+    wakeLock = await navigator.wakeLock.request('screen')
+    if (!keepScreenAwake || !data.active || document.hidden) await wakeLock.release()
+  } catch {
+    // The operating system may deny the request, such as in low power mode.
+  } finally {
+    wakeRequest = false
+  }
 }
 
 async function change(mutation: (data: AppData) => void | AppData) {
@@ -117,6 +155,7 @@ function suspendSound() {
   countdownArm = null
   guide = null
   restWarnings = null
+  automaticRest = null
   stopPreview()
   cues.stop()
 }
@@ -133,17 +172,19 @@ function prepareRestWarnings(session: Session, rest: Rest, after: number) {
 }
 
 function tickCountdownSound(left: number, lastSecond: number) {
-  const second = Math.ceil(left / 1000)
+  const current = Math.ceil(left / 1000)
+  const upcoming = Math.floor(left / 1000)
+  const second = current >= lastSecond && left - upcoming * 1000 <= 200 ? upcoming : current
   if (second < 1 || second > 5 || second >= lastSecond) return lastSecond
   if (second * 1000 - left > 600) return second
   if (!cues.running) return lastSecond
   stopPreview()
-  cues.countdown()
+  cues.countdown(Math.max(0, (left - second * 1000) / 1000))
   return second
 }
 
 function tickRestWarnings(session: Session, rest: Rest, elapsed: number) {
-  if (document.hidden) return false
+  if (document.hidden || session.restPausedAt !== undefined) return false
   if (!restWarnings || !matches(session, restWarnings.ref) || restWarnings.endedAt !== session.logs.at(-1)!.endedAt) {
     restWarnings = prepareRestWarnings(session, rest, elapsed)
   }
@@ -203,7 +244,7 @@ function tick() {
   const now = Date.now()
   if (preview) {
     const position = cadenceAt(preview.cadence, now - preview.started)
-    if (position.reps >= 2 || document.hidden || !cues.running) stopPreview()
+    if (position.cycles >= 2 || document.hidden || !cues.running) stopPreview()
     else if (position.index !== preview.last) {
       preview.last = position.index
       cues.phase(position.phase, position.duration, position.duration - position.remaining)
@@ -253,33 +294,57 @@ function tick() {
     setText('[data-clock]', seconds(elapsed))
     if (position) {
       setText('[data-phase]', phases[position.phase])
-      setText('[data-estimated-reps]', `${position.reps} reps no ritmo`)
-      const progress = main.querySelector<HTMLProgressElement>('[data-phase-progress]')
-      if (progress) progress.value = 1 - position.remaining / position.duration
+      setText('[data-estimated-reps]', String(position.reps))
+      const ring = main.querySelector<HTMLElement>('[data-cadence-ring]')
+      if (ring) {
+        ring.style.setProperty('--phase-progress', String(1 - position.remaining / position.duration))
+        ring.dataset.cadencePhase = position.phase
+      }
       const resume = main.querySelector<HTMLButtonElement>('[data-action="resume-guide"]')
       if (resume) resume.textContent = guide ? 'Reiniciar guia sonoro' : 'Retomar guia sonoro'
     }
   }
 
   if (session.phase === 'rest') {
+    if (signaling) return
     const elapsed = restElapsed(session, now)
     const warningsPending = tickRestWarnings(session, step.set.rest, elapsed)
     if (screen !== 'session') return
     const audioButton = main.querySelector<HTMLButtonElement>('[data-action="resume-rest-audio"]')
-    if (audioButton) audioButton.hidden = !warningsPending || !!cues.running
+    if (audioButton) {
+      audioButton.hidden = !warningsPending
+      audioButton.textContent = cues.running ? 'Reiniciar som do descanso' : 'Ativar avisos sonoros'
+    }
     const { min, target, max } = step.set.rest
     const selected = session.restTarget ?? target
-    const remaining = Math.ceil((selected * 1000 - elapsed) / 1000)
+    const left = selected * 1000 - elapsed
+    const remaining = Math.ceil(left / 1000)
+    const paused = session.restPausedAt !== undefined
+    const prepare = cachedNext ? countdownFor(cachedNext.exercise) : 0
+    const preparing = remaining > 0 && remaining <= prepare
+    const canAuto = !document.hidden && !paused && !!cachedNext
+    if (!canAuto) automaticRest = null
+    if (canAuto && left > 0 && (!automaticRest || !matches(session, automaticRest))) {
+      automaticRest = sessionRef(session)
+    }
+    const autoDue = canAuto && left <= 0 && left >= -1000 && automaticRest !== null && matches(session, automaticRest)
+    if (autoDue && !busy) {
+      void run(startRestSet)
+      return
+    }
     setText('[data-clock]', seconds(elapsed))
-    setText('[data-rest-countdown]', remaining > 0 && remaining <= 5 ? `Faltam ${remaining} s` : '')
-    setText('[data-rest-status]', elapsed >= max * 1000 ? (min === max ? 'Tempo previsto atingido' : 'Máximo atingido') :
+    setText('[data-rest-countdown]', preparing ? `${remaining} s` : remaining > 0 && remaining <= 5 ? `Faltam ${remaining} s` : '')
+    setText('[data-rest-status]', paused ? 'Descanso pausado' : preparing ? 'Prepare-se' :
+      elapsed >= max * 1000 ? (min === max ? 'Tempo previsto atingido' : 'Máximo atingido') :
       elapsed >= target * 1000 ? 'Padrão atingido' : elapsed >= min * 1000 ? 'Mínimo atingido' : 'Descansando')
     for (const mark of main.querySelectorAll<HTMLElement>('[data-rest-mark]')) {
       mark.classList.toggle('reached', elapsed >= Number(mark.dataset.restMark) * 1000)
       mark.setAttribute('aria-pressed', String(Number(mark.dataset.restMark) === selected))
     }
     const next = main.querySelector<HTMLButtonElement>('[data-action="start-set"]')
-    if (next) next.disabled = !session.logs.at(-1)?.metrics || elapsed < min * 1000
+    if (next) next.hidden = paused || left > 0 || autoDue
+    const pause = main.querySelector<HTMLButtonElement>('[data-action="pause-rest"]')
+    if (pause) pause.textContent = paused ? 'Retomar descanso' : 'Pausar descanso'
   }
 }
 
@@ -295,11 +360,11 @@ async function armAfterUnlock(ref: SessionRef, unlocking: Promise<boolean>, epoc
 
 async function startSet() {
   const session = data.active
-  if (!session || (session.phase !== 'ready' && !readyForNext(session, Date.now()))) return
+  if (session?.phase === 'rest') return startRestSet()
+  if (session?.phase !== 'ready') return
   const ref = sessionRef(session)
   const epoch = foreground
   stopPreview()
-  if (session.phase === 'rest') cues.stop()
   const unlocking = cues.unlock()
   let requested = false
   await change(state => {
@@ -309,10 +374,65 @@ async function startSet() {
   if (requested && data.active) await armAfterUnlock(sessionRef(data.active), unlocking, epoch, true)
 }
 
+async function startRestSet() {
+  const session = data.active
+  if (!session || document.hidden || screen !== 'session' || !restReadyToStart(session, Date.now())) return
+  const ref = sessionRef(session)
+  const epoch = foreground
+  automaticRest = null
+  signaling = true
+  stopPreview()
+  cues.stop()
+  setText('[data-rest-status]', 'Sinal de início')
+  setText('[data-rest-countdown]', '')
+  try {
+    const audible = await cues.unlock()
+    if (document.hidden || epoch !== foreground) return
+    const delay = audible ? cues.start() : 0
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay))
+    if (document.hidden || epoch !== foreground) return
+    let started = false
+    await change(state => {
+      const now = Date.now()
+      if (!document.hidden && epoch === foreground && screen === 'session' &&
+          matches(state.active, ref) && restReadyToStart(state.active, now) && requestStart(state.active, now, false)) {
+        started = beginExecution(state.active, now)
+      }
+    })
+    if (started && audible && !document.hidden && cues.running && data.active?.executionStartedAt != null) {
+      guide = { id: data.active.id, startedAt: data.active.executionStartedAt, phaseIndex: -1 }
+    }
+    if (started) go('session')
+  } finally {
+    signaling = false
+  }
+}
+
 function openEditor(workout: Workout) {
   draft = structuredClone(workout)
   expanded = new Set([draft.exercises[0].id])
   go('editor')
+}
+
+async function recoverAudio() {
+  const session = data?.active
+  if (document.hidden || !session || session.phase === 'ready') return
+  const ref = sessionRef(session)
+  const epoch = foreground
+  if (session.phase === 'countdown') {
+    if (!countdownArm && session.countdownEndsAt! > Date.now()) {
+      const unlocking = cues.unlock().then(ok => ok && !document.hidden && epoch === foreground)
+      if (await unlocking && epoch === foreground && matches(data.active, ref) && session.countdownEndsAt! > Date.now()) {
+        await armAfterUnlock(ref, unlocking, epoch)
+      }
+    }
+    return
+  }
+  if (!await cues.unlock() || document.hidden || epoch !== foreground || !matches(data.active, ref)) return
+  if (session.phase === 'running' && !guide && session.executionStartedAt !== null) {
+    guide = { id: session.id, startedAt: session.executionStartedAt, phaseIndex: -1 }
+  }
+  tick()
 }
 
 function editStructure(button: HTMLButtonElement) {
@@ -367,11 +487,12 @@ async function handleClick(button: HTMLButtonElement) {
       break
     }
     case 'start-workout':
-      await change(state => {
-        const plan = state.workouts.find(workout => workout.id === id)
-        if (plan && !state.active) state.active = newSession(plan, Date.now())
-      })
-      go('session')
+      setupWorkout = data.workouts.find(workout => workout.id === id)
+      if (setupWorkout && !session) go('setup')
+      break
+    case 'wake-lock':
+      keepScreenAwake = !keepScreenAwake
+      await syncWakeLock()
       break
     case 'countdown': {
       const { key } = button.dataset
@@ -443,18 +564,30 @@ async function handleClick(button: HTMLButtonElement) {
       const value = Number(button.dataset.seconds)
       const rest = currentStep()?.set.rest
       if (!rest || ![rest.min, rest.target, rest.max].includes(value)) break
+      if (value !== (session.restTarget ?? rest.target)) {
+        stopPreview()
+        cues.stop()
+      }
       void cues.unlock()
       await change(state => { if (matches(state.active, ref)) state.active.restTarget = value })
       tick()
       break
     }
-    case 'use-estimate': {
-      const input = button.form?.elements.namedItem('reps')
-      if (input instanceof HTMLInputElement) input.value = button.dataset.reps ?? ''
+    case 'pause-rest': {
+      if (session?.phase !== 'rest') break
+      const ref = sessionRef(session)
+      automaticRest = null
+      restWarnings = null
+      stopPreview()
+      cues.stop()
+      if (session.restPausedAt !== undefined) void cues.unlock()
+      await change(state => { if (matches(state.active, ref)) toggleRestPause(state.active, Date.now()) })
+      tick()
       break
     }
     case 'resume-rest-audio':
-      if (await cues.unlock()) tick()
+      restWarnings = null
+      if (await cues.restart()) tick()
       else message('Não foi possível ativar os avisos sonoros.')
       break
     case 'finish-set': {
@@ -470,27 +603,36 @@ async function handleClick(button: HTMLButtonElement) {
       const step = currentStep()
       if (finished && data.active && step && epoch === foreground && !document.hidden) {
         restWarnings = prepareRestWarnings(data.active, step.set.rest, -1)
+        automaticRest = sessionRef(data.active)
       }
       go('session')
       break
     }
     case 'close-session': {
       if (!session) break
-      const partial = session.logs.length < steps(session.workout).length
-      const prompt = session.logs.length ? 'Encerrar e salvar as séries registradas como sessão parcial?' : 'Sair desta sessão sem séries registradas?'
-      if (partial && !window.confirm(prompt)) break
-      suspendSound()
-      let closed = false
-      await change(state => { closed = closeSession(state, sessionRef(session), Date.now()) })
-      if (!closed) {
-        render()
-        message('Salve o registro pendente antes de concluir.')
+      if (session.logs.length) {
+        reviewId = session.id
+        finishRequestedAt = Date.now()
+        go('review')
         break
       }
-      go(session.logs.length ? 'history' : 'training')
-      if (session.logs.length) message(partial ? 'Sessão parcial salva.' : 'Sessão concluída e salva.')
+      if (!window.confirm('Sair desta sessão sem séries registradas?')) break
+      suspendSound()
+      await change(state => { closeSession(state, sessionRef(session), Date.now()) })
+      go('training')
       break
     }
+    case 'edit-review':
+      reviewId = id
+      finishRequestedAt = undefined
+      go('review')
+      break
+    case 'delete-occurrence':
+      if (window.confirm('Excluir esta ocorrência do treino?')) {
+        await change(state => { state.occurrences = state.occurrences?.filter(item => item.id !== id) })
+        render()
+      }
+      break
     case 'delete-session': {
       const archived = data.history.find(item => item.id === id)
       if (!archived || !window.confirm(`Apagar a sessão de ${archived.workout.name} de ${sessionDate(archived)}? Os registros dessa sessão serão removidos.`)) break
@@ -509,14 +651,7 @@ async function handleClick(button: HTMLButtonElement) {
     }
     case 'export': {
       data = await update()
-      const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }))
-      const download = document.createElement('a')
-      download.href = url
-      download.download = `progressao-de-carga-${localDate(new Date())}.json`
-      document.body.append(download)
-      download.click()
-      download.remove()
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      downloadJson(data, `progressao-de-carga-${localDate(new Date())}.json`)
       break
     }
     case 'import':
@@ -527,7 +662,83 @@ async function handleClick(button: HTMLButtonElement) {
   }
 }
 
-async function handleSubmit(form: HTMLFormElement) {
+function downloadJson(value: unknown, filename: string) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }))
+  const download = document.createElement('a')
+  download.href = url
+  download.download = filename
+  document.body.append(download)
+  download.click()
+  download.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function fieldReader(form: HTMLFormElement) {
+  const fields = new FormData(form)
+  return (name: string) => String(fields.get(name) ?? '').trim()
+}
+
+function sessionForLog(state: AppData, form: HTMLFormElement) {
+  return state.active?.id === form.dataset.session ? state.active :
+    state.history.find(item => item.id === form.dataset.session)
+}
+
+function collapseCompletedRecord(form: HTMLFormElement) {
+  const record = form.closest<HTMLDetailsElement>('[data-series-record][data-auto-collapse]')
+  if (!record?.isConnected || form.contains(document.activeElement) || form.querySelector('[aria-invalid="true"]')) return
+  const metrics = sessionForLog(data, form)?.logs.find(log => log.setId === form.dataset.set)?.metrics
+  if (metrics?.load == null || metrics.reps == null) return
+  record.removeAttribute('data-auto-collapse')
+  record.open = false
+}
+
+async function saveLogField(input: HTMLInputElement) {
+  const form = input.form
+  if (form?.dataset.form !== 'log') return
+  const name = input.name
+  const entered = input.value.trim()
+  let fields: Partial<Metrics>
+  switch (name) {
+    case 'load': fields = { load: entered ? parseLoad(entered) : null }; break
+    case 'reps': fields = { reps: input.validity.badInput ? NaN : entered ? Number(entered) : null }; break
+    case 'rir': {
+      const range = /^(\d+)\s*[-–—]\s*(\d+)$/.exec(entered)
+      fields = { rir: !entered ? null : range ? { min: Number(range[1]), max: Number(range[2]) } :
+        /^\d+$/.test(entered) ? Number(entered) : NaN }
+      break
+    }
+    default: return
+  }
+
+  const status = form.querySelector<HTMLElement>('[data-log-status]')
+  const blank: Metrics = { load: null, reps: null, rir: null, note: '' }
+  if (!validMetrics({ ...blank, ...fields })) {
+    input.setAttribute('aria-invalid', 'true')
+    if (status) status.textContent = 'Confira o valor informado'
+    return
+  }
+
+  input.removeAttribute('aria-invalid')
+  if (status) status.textContent = 'Salvando…'
+  await change(state => {
+    const session = sessionForLog(state, form)
+    const log = session?.logs.find(item => item.setId === form.dataset.set)
+    if (session && log) saveMetrics(session, log.setId, { ...(log.metrics ?? blank), ...fields })
+  })
+  const savedSession = sessionForLog(data, form)
+  const saved = savedSession?.logs.find(item => item.setId === form.dataset.set)
+  if (status && input.value.trim() === entered && !form.querySelector('[aria-invalid="true"]')) {
+    status.textContent = saved ? 'Registro salvo' : 'Série não encontrada'
+  }
+  const summary = form.closest('details')?.querySelector<HTMLElement>('[data-log-summary]')
+  const step = savedSession && steps(savedSession.workout).find(item => item.set.id === saved?.setId)
+  if (summary && step && saved?.metrics) summary.textContent = loadText(saved.metrics, (saved.equipment ?? equipmentFor(step.exercise)).unit)
+  const title = form.closest('details')?.querySelector<HTMLElement>('[data-record-title]')
+  if (title) title.textContent = saved?.metrics?.load != null && saved.metrics.reps != null ? 'Editar série' : 'Registrar série'
+  collapseCompletedRecord(form)
+}
+
+async function handleSubmit(form: HTMLFormElement, submitter?: HTMLElement | null) {
   if (form.dataset.form === 'editor' && draft) {
     readEditor(form, draft)
     if (!validWorkout(draft)) {
@@ -554,29 +765,119 @@ async function handleSubmit(form: HTMLFormElement) {
     draft = null
     go('training')
     message('Ficha salva.')
-  } else if (form.dataset.form === 'log') {
-    const fields = new FormData(form)
-    const load = parseLoad(String(fields.get('load')))
-    const reps = String(fields.get('reps')).trim()
-    const rir = String(fields.get('rir')).trim()
-    const metrics: Metrics = {
-      load,
-      reps: reps ? Number(reps) : NaN, rir: rir ? Number(rir) : null, note: String(fields.get('note')).trim(),
+  } else if (form.dataset.form === 'setup') {
+    const value = fieldReader(form)
+    const gym = value('gym')
+    const watch = value('watch')
+    if (!gymChoices.some(choice => choice === gym) || watch !== 'sim' && watch !== 'nao') return
+    await change(state => {
+      const plan = state.workouts.find(item => item.id === form.dataset.workout)
+      if (!plan || state.active) return
+      const session = newSession(plan, Date.now())
+      session.watchStarted = watch === 'sim'
+      if (gym) {
+        session.gym = gym
+        const known = new Map<string, ReturnType<typeof equipmentFor>>()
+        for (const prior of [...state.history].sort((a,b) => a.startedAt - b.startedAt)) {
+          if (prior.gym?.toLowerCase() !== gym.toLowerCase()) continue
+          const priorSteps = new Map(steps(prior.workout).map(step => [step.set.id, step]))
+          for (const log of prior.logs) {
+            const step = priorSteps.get(log.setId)!
+            known.set(step.exercise.key, log.equipment ?? equipmentFor(step.exercise))
+          }
+        }
+        for (const exercise of session.workout.exercises) {
+          const recorded = known.get(exercise.key)
+          const option = exercise.equipment.find(item => item.id === recorded?.id && item.unit === recorded?.unit)
+          if (!recorded || !option) continue
+          exercise.selectedEquipment = option.id
+          option.machine = recorded.machine
+          option.setup = recorded.setup
+        }
+      }
+      state.active = session
+    })
+    go('session')
+  } else if (form.dataset.form === 'machine') {
+    const value = fieldReader(form)
+    await change(state => {
+      const session = state.active
+      if (!session || (session.phase !== 'ready' && session.phase !== 'rest')) return
+      const exercise = session.workout.exercises.find(item => item.id === form.dataset.exercise)
+      const option = exercise?.equipment.find(item => item.id === value('equipment'))
+      if (!exercise || !option) return
+      exercise.selectedEquipment = option.id
+      option.machine = value('machine') || undefined
+      option.setup = value('setup') || undefined
+    })
+    render()
+    message('Aparelho atualizado para as próximas séries.')
+  } else if (form.dataset.form === 'review') {
+    const value = fieldReader(form)
+    const answer = value('discomfort')
+    if (answer !== 'sim' && answer !== 'nao' || !value('boredom')) return
+    const discomfort = answer === 'sim'
+    const boredom = Number(value('boredom'))
+    const review = {
+      discomfort, affectedSet: discomfort ? value('affectedSet') || undefined : undefined,
+      detail: discomfort ? value('detail') : '', nextDay: discomfort ? value('nextDay') : '',
+      boredom, boredomNote: boredom ? value('boredomNote') : '',
     }
-    if (!validMetrics(metrics)) {
-      message('Confira a carga, as repetições e o RIR informado.')
+    if (!validReview(review)) return
+    const kind = value('occurrence')
+    if (kind && !value('reason')) {
+      message('Informe o motivo da ocorrência.')
       return
     }
     let saved = false
     await change(state => {
-      const id = form.dataset.session
-      const session = state.active?.id === id ? state.active : state.history.find(item => item.id === id)
-      if (session) saved = saveMetrics(session, form.dataset.set!, metrics)
+      const active = state.active?.id === form.dataset.session ? state.active : null
+      const session = active ?? state.history.find(item => item.id === form.dataset.session)
+      if (!session || review.affectedSet && !session.logs.some(log => log.setId === review.affectedSet)) return
+      if (active && kind) {
+        const occurrence = { id: crypto.randomUUID(), date: active.date, kind, workout: active.workout.name,
+          reason: value('reason'), preference: value('preference') }
+        if (!validOccurrence(occurrence)) return
+        (state.occurrences ??= []).push(occurrence)
+      }
+      session.review = review
+      saved = !active || closeSession(state, sessionRef(active), finishRequestedAt ?? Date.now())
     })
-    const open = [...main.querySelectorAll('details')].map(details => details.open)
+    if (!saved) return
+    if (!data.active) suspendSound()
+    go('history')
+    message('Avaliação salva.')
+  } else if (form.dataset.form === 'occurrence') {
+    const value = fieldReader(form)
+    const occurrence = { id: form.dataset.id || crypto.randomUUID(), date: value('date'), kind: value('kind'),
+      workout: value('workout'), reason: value('reason'), preference: value('preference') }
+    if (!validOccurrence(occurrence)) {
+      message('Confira a data e o motivo da ocorrência.')
+      return
+    }
+    await change(state => {
+      const list = state.occurrences ??= []
+      const index = list.findIndex(item => item.id === occurrence.id)
+      if (index < 0) list.push(occurrence)
+      else list[index] = occurrence
+    })
     render()
-    main.querySelectorAll('details').forEach((details, index) => { if (open[index]) details.open = true })
-    message(saved ? 'Registro salvo.' : 'A série já não está disponível.')
+    message('Ocorrência salva.')
+  } else if (form.dataset.form === 'analysis') {
+    const value = fieldReader(form)
+    const from = value('from')
+    const through = value('through')
+    if (from && !validDate(from) || through && !validDate(through) || from && through && from > through) {
+      message('Confira o período da análise.')
+      return
+    }
+    const report = trainingReport(await update(), from, through, value('notes') !== '')
+    if (submitter instanceof HTMLButtonElement && submitter.value === 'preview') {
+      const preview = form.querySelector<HTMLElement>('[data-analysis-preview]')!
+      preview.hidden = false
+      preview.querySelector('textarea')!.value = JSON.stringify(report, null, 2)
+      preview.querySelector('textarea')!.focus()
+    } else downloadJson(report, 'analise-de-treino.json')
   }
 }
 
@@ -601,9 +902,43 @@ main.addEventListener('submit', event => {
   const form = event.target
   if (!(form instanceof HTMLFormElement)) return
   event.preventDefault()
-  void run(() => handleSubmit(form))
+  void run(() => handleSubmit(form, event.submitter))
 })
-main.addEventListener('change', updateEditorUnit)
+main.addEventListener('input', event => {
+  const input = event.target
+  if (input instanceof HTMLInputElement && input.form?.dataset.form === 'log') {
+    void saveLogField(input).catch(report)
+  }
+  if (input instanceof HTMLInputElement && input.name === 'boredom' && input.form?.dataset.form === 'review') {
+    input.form.querySelector<HTMLOutputElement>('[data-boredom-value]')!.value = `${input.value}/4`
+    input.form.querySelector<HTMLElement>('[data-boredom-field]')!.hidden = input.value === '0'
+  }
+})
+main.addEventListener('focusout', event => {
+  const input = event.target
+  if (!(input instanceof HTMLInputElement) || input.form?.dataset.form !== 'log') return
+  const form = input.form
+  window.setTimeout(() => collapseCompletedRecord(form), 0)
+})
+main.addEventListener('change', event => {
+  updateEditorUnit(event)
+  const input = event.target
+  if (input instanceof HTMLInputElement && input.name === 'discomfort' && input.form?.dataset.form === 'review') {
+    input.form.querySelector<HTMLElement>('[data-discomfort-fields]')!.hidden = fieldReader(input.form)('discomfort') !== 'sim'
+  }
+  const select = event.target
+  if (!(select instanceof HTMLSelectElement)) return
+  const form = select.form
+  if (form?.dataset.form === 'review') {
+    const occurrence = form.querySelector<HTMLElement>('[data-occurrence-fields]')
+    if (occurrence) occurrence.hidden = !fieldReader(form)('occurrence')
+  } else if (form?.dataset.form === 'machine') {
+    const current = data.active?.workout.exercises.find(exercise => exercise.id === form.dataset.exercise)
+    const option = current?.equipment.find(item => item.id === select.value)
+    form.querySelector<HTMLInputElement>('[name="machine"]')!.value = option?.machine ?? ''
+    form.querySelector<HTMLInputElement>('[name="setup"]')!.value = option?.setup ?? ''
+  }
+})
 main.addEventListener('invalid', event => {
   if (event.target instanceof Element) {
     const group = event.target.closest('details')
@@ -625,9 +960,16 @@ importInput.addEventListener('change', () => {
 })
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) suspendSound()
-  else tick()
+  else {
+    tick()
+    void recoverAudio().catch(report)
+    void syncWakeLock()
+  }
 })
 window.addEventListener('pagehide', suspendSound)
+window.addEventListener('pageshow', event => {
+  if (event.persisted) void recoverAudio().catch(report)
+})
 setInterval(tick, 40)
 
 try {
